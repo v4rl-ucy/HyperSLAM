@@ -1,0 +1,71 @@
+# The original 2022 code of HyperSLAM (RA-L 2022, "Continuous-Time Stereo-Inertial Odometry"), which a
+# maintainer attached to https://github.com/VIS4ROB-lab/HyperSLAM/issues/11 as "the exact original version of
+# HyperSLAM used for our evaluations (to the best of my knowledge)". It includes the stereo-inertial mode.
+# The archive is downloaded during the build and checked by sha256; it is not part of this repository
+# (its LICENCE.txt says "All Rights Reserved").
+#
+# Build:   docker build --build-arg JOBS=3 -f docker/Dockerfile.original -t hyperslam:original .
+# Run:     docker run --rm -v <data>:/data:ro hyperslam:original
+#          env: SETUPS (default "stereo stereo_inertial"), SEQS (default "V1_02_medium"), HYPER_OUT (results
+#          folder, default a fresh temporary folder), RATE (bag playback rate, default 1; the front end drops
+#          images when it cannot keep up, which can make the estimate diverge)
+# Data:    EuRoC rosbags with /cam0/image_raw, /cam1/image_raw and /imu0; see the header of the Dockerfile in the root folder.
+
+FROM ros:noetic-perception-focal
+
+ARG JOBS=3
+ENV DEBIAN_FRONTEND=noninteractive
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+
+# The image's ROS apt source (snapshots.ros.org) answers 403: use packages.ros.org with the current key.
+RUN rm -f /etc/apt/sources.list.d/ros1-snapshots.list \
+    && apt-get update && apt-get install -y --no-install-recommends curl ca-certificates \
+    && curl -fsSL https://raw.githubusercontent.com/ros/rosdistro/master/ros.key \
+       -o /usr/share/keyrings/ros-archive-keyring.gpg \
+    && echo "deb [signed-by=/usr/share/keyrings/ros-archive-keyring.gpg] http://packages.ros.org/ros/ubuntu focal main" \
+       > /etc/apt/sources.list.d/ros1-latest.list \
+    && apt-get update && apt-get install -y --no-install-recommends \
+        build-essential cmake git unzip gcc-9 g++-9 procps python3-pip ros-noetic-visualization-msgs \
+        libgtest-dev libgflags-dev libeigen3-dev libsuitesparse-dev libatlas-base-dev \
+        libopencv-dev libyaml-cpp-dev libboost-all-dev \
+    && rm -rf /var/lib/apt/lists/*
+# GCC 9, as in the authors' CI file: Boost 1.71 (bimap) does not compile with GCC 10 in C++20 mode.
+ENV CC=gcc-9 CXX=g++-9
+
+RUN git clone -q --depth 1 -b v0.6.0 https://github.com/google/glog.git /tmp/glog \
+    && cmake -S /tmp/glog -B /tmp/glog/build -DCMAKE_BUILD_TYPE=Release -DWITH_GTEST=OFF -DBUILD_TESTING=OFF \
+    && cmake --build /tmp/glog/build -j"${JOBS}" --target install && ldconfig && rm -rf /tmp/glog
+
+# Ceres 2.0: the code uses ceres::LocalParameterization and the 2.0 solver options. -march=native as in the
+# project itself, so that both sides agree on Eigen's alignment.
+RUN git clone -q --depth 1 -b 2.0.0 https://github.com/ceres-solver/ceres-solver.git /tmp/ceres \
+    && cmake -S /tmp/ceres -B /tmp/ceres/build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF \
+        -DBUILD_EXAMPLES=OFF -DBUILD_BENCHMARKS=OFF -DCMAKE_CXX_FLAGS=-march=native \
+    && cmake --build /tmp/ceres/build -j"${JOBS}" --target install && ldconfig && rm -rf /tmp/ceres
+
+# Versions of the authors' evaluation/requirements.txt (numpy >= 1.23 cannot read their ", " delimiter).
+RUN pip3 install --no-cache-dir evo==1.15.0 numpy==1.21.2 scipy==1.7.1 pandas==1.3.2 matplotlib==3.4.3 \
+        seaborn==0.11.2 PyYAML==5.4.1 natsort==7.1.1 Pygments==2.10.0
+
+# The archive has empty submodule folders without commit ids: magic_enum is the last commit before the archive's
+# date (2022-02-23), Sophus the last one before it needed fmt, which the project does not mention.
+# abseil is not used by the code, benchmark only by HyperBench, which is not built.
+RUN curl -fsSL -o /tmp/hyper.zip https://github.com/user-attachments/files/16330084/HyperDevelop-IROS2022.zip \
+    && echo "d1cdf8de3fe567345002f32eede888605e1e1292f6034ebc472535bcd931d573  /tmp/hyper.zip" | sha256sum -c - \
+    && unzip -q /tmp/hyper.zip -d /opt && mv /opt/HyperDevelop-IROS2022 /hyperslam && rm /tmp/hyper.zip \
+    && git clone -q https://github.com/strasdat/Sophus.git /hyperslam/external/sophus \
+    && git -C /hyperslam/external/sophus checkout -q 97e71617749a32b83cdd411591ebb2ede9d330f0 \
+    && git clone -q https://github.com/Neargye/magic_enum.git /hyperslam/external/magic_enum \
+    && git -C /hyperslam/external/magic_enum checkout -q c9388f1c99f1867bb9b1d6c813156d599ee00438
+
+# Release, as in the authors' .github/workflows/main.yml.
+RUN . /opt/ros/noetic/setup.sh \
+    && cmake -S /hyperslam -B /hyperslam/build -DCMAKE_BUILD_TYPE=Release -DHYPER_ENABLE_BENCHMARKS=OFF \
+    && cmake --build /hyperslam/build -j"${JOBS}"
+
+COPY docker/run_original.py docker/asl_to_bag.py /demo/
+RUN useradd -m -u 1000 hyper
+ENV PYTHONUNBUFFERED=1 MPLBACKEND=Agg
+USER hyper
+WORKDIR /demo
+CMD ["bash", "-c", ". /opt/ros/noetic/setup.sh && exec python3 run_original.py"]
